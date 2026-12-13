@@ -17,6 +17,7 @@ service_identity=fd000000000000000000000000000020
 service_uid=45679
 service_gid=45679
 daemon_pid=""
+unconfigured_daemon_pid=""
 service_pid=""
 held_pid=""
 slow_pids=""
@@ -25,7 +26,7 @@ gid_chain=CMXSSH3_GID
 mcast_if=cmxmcast0
 
 cleanup() {
-    for pid in $slow_pids $held_pid $daemon_pid $service_pid; do
+    for pid in $slow_pids $held_pid $daemon_pid $unconfigured_daemon_pid $service_pid; do
         if [ -n "$pid" ]; then
             kill "$pid" 2>/dev/null || true
         fi
@@ -87,13 +88,48 @@ ip link set dev "$mcast_if" up
 ip -6 addr add 2001:db8:ffff::1/64 dev "$mcast_if" nodad
 ip -6 route replace ff00::/8 dev "$mcast_if"
 
+if "$binary" --multicast-interface cmx-does-not-exist \
+    --socket "$tmp_dir/invalid-interface.sock" \
+    --socket-group "$identity" >"$tmp_dir/invalid-interface.log" 2>&1; then
+    echo "helper accepted a nonexistent multicast interface" >&2
+    exit 1
+fi
+if "$binary" --multicast-interface lo \
+    --socket "$tmp_dir/loopback-interface.sock" \
+    --socket-group "$identity" >"$tmp_dir/loopback-interface.log" 2>&1; then
+    echo "helper accepted loopback as its multicast interface" >&2
+    exit 1
+fi
+
+# The helper remains usable for its pre-existing unicast operations without a
+# multicast interface, but the explicit multicast operations must fail closed.
+"$binary" \
+    --socket "$tmp_dir/unconfigured.sock" \
+    --socket-group "$identity" \
+    --allowed-uid 0 \
+    --max-children 2 \
+    --request-timeout-ms 1200 \
+    --connect-timeout-ms 2000 >"$tmp_dir/unconfigured.log" 2>&1 &
+unconfigured_daemon_pid=$!
+for _ in $(seq 1 50); do
+    [ -S "$tmp_dir/unconfigured.sock" ] && break
+    sleep 0.1
+done
+[ -S "$tmp_dir/unconfigured.sock" ]
+python3 "$repo/tests/helper_client.py" multicast-disabled \
+    "$tmp_dir/unconfigured.sock" "$identity_uid"
+kill "$unconfigured_daemon_pid"
+wait "$unconfigured_daemon_pid" 2>/dev/null || true
+unconfigured_daemon_pid=""
+
 "$binary" \
     --socket "$tmp_dir/helper.sock" \
     --socket-group "$identity" \
     --allowed-uid 0 \
     --max-children 2 \
     --request-timeout-ms 1200 \
-    --connect-timeout-ms 2000 >"$tmp_dir/daemon.log" 2>&1 &
+    --connect-timeout-ms 2000 \
+    --multicast-interface "$mcast_if" >"$tmp_dir/daemon.log" 2>&1 &
 daemon_pid=$!
 
 for _ in $(seq 1 50); do

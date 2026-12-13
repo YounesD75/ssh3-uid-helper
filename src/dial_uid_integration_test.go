@@ -47,7 +47,7 @@ func TestRealDaemonMulticast(t *testing.T) {
 	serviceUID := uint32(serviceUID64)
 	helperSocketPath = os.Getenv("CMXSAFE_HELPER_TEST_SOCKET")
 	helperExpectedUID = 0
-	group := &net.UDPAddr{IP: net.ParseIP("ff3e::d00d"), Port: 16355}
+	group := &net.UDPAddr{IP: net.ParseIP("ff35:40:fd00::8000:d00d"), Port: 16355}
 	first, err := bindIdentityUDPMulticast(uid, group)
 	if err != nil {
 		t.Fatal(err)

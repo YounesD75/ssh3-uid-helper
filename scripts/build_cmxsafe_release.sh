@@ -165,6 +165,7 @@ jq -n \
         "tcp-listen-accept",
         "udp-bind",
         "ipv6-multicast-connect-join-v1",
+        "ipv6-multicast-pinned-interface-v1",
         "nss-supplementary-gid-socket-credentials-v1",
         "scm-rights",
         "cmxsafe-endpoint-lease-protocol-v1",

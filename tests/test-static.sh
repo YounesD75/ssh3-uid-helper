@@ -36,6 +36,9 @@ grep -Fq 'bindIdentityUDP' "$repo/src/dial_uid.go"
 grep -Fq 'bindIdentityUDPMulticast' "$repo/src/dial_uid.go"
 grep -Fq 'IPV6_JOIN_GROUP' "$repo/src/helper_daemon_v2.cpp"
 grep -Fq 'IPV6_MULTICAST_ALL' "$repo/src/helper_daemon_v2.cpp"
+grep -Fq 'IPV6_MULTICAST_IF' "$repo/src/helper_daemon_v2.cpp"
+grep -Fq -- '--multicast-interface' "$repo/src/helper_daemon_v2.cpp"
+grep -Fq 'ipv6-multicast-pinned-interface-v1' "$repo/scripts/build_cmxsafe_release.sh"
 grep -Fq 'SO_REUSEPORT' "$repo/src/helper_daemon_v2.cpp"
 grep -Fq 'accept_identity_socket' "$repo/src/helper_daemon_v2.cpp"
 grep -Fq 'c5d8de70b5327145858b984db54948a82fdbeb0a' "$repo/tests/test-ssh3-integration.sh"
@@ -54,6 +57,12 @@ if grep -Eq 'gid=|host=|sscanf' "$repo/src/helper_daemon_v2.cpp" "$repo/src/dial
 fi
 if grep -Eq 'AF_INET[^6]' "$repo/src/helper_daemon_v2.cpp"; then
     echo 'IPv4 socket family remains in the daemon' >&2
+    exit 1
+fi
+
+if grep -Fq 'join_multicast_interfaces' "$repo/src/helper_daemon_v2.cpp" ||
+   grep -Fq 'getifaddrs' "$repo/src/helper_daemon_v2.cpp"; then
+    echo 'multicast helper still discovers or joins arbitrary interfaces' >&2
     exit 1
 fi
 

@@ -154,7 +154,7 @@ func TestBuildHelperRequestUDP(t *testing.T) {
 }
 
 func TestBuildHelperRequestUDPMulticast(t *testing.T) {
-	destination := &net.UDPAddr{IP: net.ParseIP("ff3e::1234"), Port: 16353}
+	destination := &net.UDPAddr{IP: net.ParseIP("ff35:40:fd00::8000:1234"), Port: 16353}
 	request, requestID, socketType, err := buildHelperRequest(42, "udp6", destination, 24006)
 	if err != nil {
 		t.Fatal(err)
@@ -184,8 +184,13 @@ func TestBuildHelperRequestUDPMulticastRejectsAmbiguousOrMissingSource(t *testin
 	}{
 		{"interface-local", "ff01::1234", 24006},
 		{"link-local", "ff02::1234", 24006},
-		{"missing-source", "ff3e::1234", 0},
-		{"privileged-source", "ff3e::1234", 443},
+		{"unassigned-scope-6", "ff36::1234", 24006},
+		{"unassigned-scope-7", "ff37::1234", 24006},
+		{"unassigned-scope-9", "ff39::1234", 24006},
+		{"unassigned-scope-13", "ff3d::1234", 24006},
+		{"reserved-scope-15", "ff3f::1234", 24006},
+		{"missing-source", "ff35:40:fd00::8000:1234", 0},
+		{"privileged-source", "ff35:40:fd00::8000:1234", 443},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if _, _, _, err := buildHelperRequest(42, "udp6", &net.UDPAddr{
@@ -196,14 +201,14 @@ func TestBuildHelperRequestUDPMulticastRejectsAmbiguousOrMissingSource(t *testin
 		})
 	}
 	if _, _, _, err := buildHelperRequest(42, "tcp6", &net.UDPAddr{
-		IP: net.ParseIP("ff3e::1234"), Port: 16353,
+		IP: net.ParseIP("ff35:40:fd00::8000:1234"), Port: 16353,
 	}, 24006); err == nil {
 		t.Fatal("TCP multicast connect accepted")
 	}
 }
 
 func TestBuildHelperMulticastJoinRequest(t *testing.T) {
-	group := &net.UDPAddr{IP: net.ParseIP("ff3e::1234"), Port: 16353}
+	group := &net.UDPAddr{IP: net.ParseIP("ff35:40:fd00::8000:1234"), Port: 16353}
 	request, requestID, socketType, err := buildHelperMulticastJoinRequest(1007, group)
 	if err != nil {
 		t.Fatal(err)
@@ -225,6 +230,18 @@ func TestBuildHelperMulticastJoinRequest(t *testing.T) {
 	}
 }
 
+func TestBuildHelperMulticastJoinRequestAcceptsAssignedScopes(t *testing.T) {
+	for _, scope := range []string{"3", "4", "5", "8", "e"} {
+		group := &net.UDPAddr{
+			IP:   net.ParseIP("ff3" + scope + ":40:fd00::8000:1234"),
+			Port: 16353,
+		}
+		if _, _, _, err := buildHelperMulticastJoinRequest(1007, group); err != nil {
+			t.Fatalf("assigned multicast scope %s rejected: %v", scope, err)
+		}
+	}
+}
+
 func TestBuildHelperMulticastJoinRequestRejectsInvalidInput(t *testing.T) {
 	for _, test := range []struct {
 		name  string
@@ -236,8 +253,10 @@ func TestBuildHelperMulticastJoinRequestRejectsInvalidInput(t *testing.T) {
 		{"loopback", &net.UDPAddr{IP: net.ParseIP("::1"), Port: 16353}},
 		{"interface-local", &net.UDPAddr{IP: net.ParseIP("ff01::20"), Port: 16353}},
 		{"link-local", &net.UDPAddr{IP: net.ParseIP("ff02::20"), Port: 16353}},
-		{"privileged-port", &net.UDPAddr{IP: net.ParseIP("ff3e::20"), Port: 443}},
-		{"zone", &net.UDPAddr{IP: net.ParseIP("ff3e::20"), Port: 16353, Zone: "eth0"}},
+		{"unassigned-scope", &net.UDPAddr{IP: net.ParseIP("ff36::20"), Port: 16353}},
+		{"reserved-scope", &net.UDPAddr{IP: net.ParseIP("ff3f::20"), Port: 16353}},
+		{"privileged-port", &net.UDPAddr{IP: net.ParseIP("ff35:40:fd00::8000:20"), Port: 443}},
+		{"zone", &net.UDPAddr{IP: net.ParseIP("ff35:40:fd00::8000:20"), Port: 16353, Zone: "eth0"}},
 		{"ipv4", &net.UDPAddr{IP: net.ParseIP("239.1.2.3"), Port: 16353}},
 	} {
 		t.Run(test.name, func(t *testing.T) {

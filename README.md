@@ -137,23 +137,37 @@ descriptors are rejected.
 
 IPv6 multicast uses two new, explicit v2 operations without changing the
 40-byte wire size or the meaning of any v1/v2 unicast operation. Both require
-an unscoped IPv6 multicast address whose scope is at least realm-local; the
-interface-local and link-local scopes are rejected because the protocol does
-not accept a caller-controlled interface index. Ordinary `UDP_CONNECT` still
-rejects every multicast destination and ordinary `UDP_BIND` still requires a
-zero destination field.
+an unscoped IPv6 multicast address in one of the assigned scopes: realm-local
+(`3`), admin-local (`4`), site-local (`5`), organization-local (`8`) or global
+(`e`). Interface-local, link-local, unassigned and reserved scopes are rejected.
+Ordinary `UDP_CONNECT` still rejects every multicast destination and ordinary
+`UDP_BIND` still requires a zero destination field.
 
-`JOIN_UDP_MULTICAST` is restricted to ports `1024..65535`. After the worker has
-dropped to the authenticated UID/GID vector, it creates an IPv6-only UDP
-socket, enables `SO_REUSEADDR` and `SO_REUSEPORT`, disables
-`IPV6_MULTICAST_ALL`, binds `[::]:port`, and applies `IPV6_JOIN_GROUP` on every
-UP, multicast-capable, non-loopback interface. The operation fails closed if
-it cannot join at least one eligible interface. Each authenticated SSH3
-session receives its own socket. Multiple authorized sessions may therefore
-join the same group and port, and the Linux kernel delivers a copy to each;
-the helper and SSH3 do not implement a user-space fanout loop. Disabling
+The regression address `ff35:40:fd00::8000:cafe` is deliberately an RFC 3306
+prefix-based group: scope `5`, prefix length `64`, prefix `fd00::/64`, and the
+RFC 3307 dynamic Group ID `0x8000cafe` (at least `0x80000000`).
+
+Multicast operations are disabled unless the daemon starts with exactly one
+`--multicast-interface IFACE`. Startup validates that the interface exists, is
+UP, multicast-capable and is not loopback. `CONNECT_UDP_MULTICAST` sets
+`IPV6_MULTICAST_IF` to that fixed interface and explicitly enables
+`IPV6_MULTICAST_LOOP`; it never relies on the namespace's default multicast
+route. `JOIN_UDP_MULTICAST` is restricted to ports
+`1024..65535`. After the worker has dropped to the authenticated UID/GID vector,
+it creates an IPv6-only UDP socket, enables `SO_REUSEADDR` and `SO_REUSEPORT`,
+disables `IPV6_MULTICAST_ALL`, binds `[::]:port`, and applies
+one `IPV6_JOIN_GROUP` on that same fixed interface. It never joins `eth0`,
+`net1`, or any other interface implicitly. Each authenticated SSH3 session
+receives its own socket. Multiple authorized sessions may therefore join the
+same group and port, and the Linux kernel delivers a copy to each; the helper
+and SSH3 do not implement a user-space fanout loop. Disabling
 `IPV6_MULTICAST_ALL` prevents a socket from receiving traffic solely because a
 different process joined another group on the same port.
+
+The release manifest advertises both `ipv6-multicast-connect-join-v1` and
+`ipv6-multicast-pinned-interface-v1`. A control plane must require the second
+capability before enabling multicast; the first capability alone does not prove
+that traffic is isolated to an operator-selected gateway interface.
 
 The response repeats the version and request identifier, returns a structured
 status and system errno, and includes exactly one `SCM_RIGHTS` descriptor only
@@ -207,6 +221,12 @@ runs the daemon as root with only `CAP_SETUID` and `CAP_SETGID`, restricts it to
 Unix and IPv6 sockets, and applies filesystem, namespace and device hardening.
 The socket is `0660 root:ssh3-helper`; the current SSH3 deployment calls it as
 root and is additionally checked as UID 0 by the daemon.
+
+The packaged unit intentionally leaves multicast disabled. A deployment that
+enables it must extend the daemon command with a dedicated, trusted gateway bus,
+for example `--multicast-interface cmxmcast0`. Do not select an endpoint-facing
+or general-purpose interface. CMXsafe's Kubernetes deployment supplies the
+fixed interface explicitly rather than allowing a request to choose one.
 
 The signed archive also contains `cmxsafe-endpointd`, `ENDPOINTD.md`, and its
 NOTICE. Install that binary only on endpoint systems that participate in Mirror
@@ -348,8 +368,13 @@ used to bypass the helper.
   never shares the protected port.
 - Requested outbound source port already owned: the helper fails closed with
   `EADDRINUSE`; it never silently selects a different source port.
-- No UP, multicast-capable, non-loopback interface accepts the group join: the
-  multicast request fails and no descriptor is returned.
+- Missing `--multicast-interface`: unicast operations remain available, while
+  both multicast operations fail with `ENODEV` and return no descriptor.
+- Configured multicast interface missing, down, loopback or not
+  multicast-capable: daemon startup fails closed.
+- The fixed interface rejects the group join or outbound interface selection:
+  the multicast request fails and no descriptor is returned; the daemon never
+  retries on another interface.
 - Missing Security Context: the socket may be created, but the external
   enforcer blocks its traffic.
 - Enforcer unhealthy: gateway readiness remains failed closed; the helper does

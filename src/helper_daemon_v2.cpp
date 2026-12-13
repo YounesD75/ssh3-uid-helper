@@ -8,12 +8,12 @@
 #include <endian.h>
 #include <fcntl.h>
 #include <grp.h>
-#include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pwd.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -31,7 +31,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -86,6 +85,8 @@ struct Config {
     unsigned int max_children = 64;
     int request_timeout_ms = 3000;
     int connect_timeout_ms = 5000;
+    std::string multicast_interface;
+    unsigned int multicast_ifindex = 0;
 };
 
 struct Identity {
@@ -186,6 +187,14 @@ Config parse_args(int argc, char **argv) {
             if (config.connect_timeout_ms == 0) {
                 throw std::runtime_error("connect timeout must be greater than zero");
             }
+        } else if (arg == "--multicast-interface") {
+            if (!config.multicast_interface.empty()) {
+                throw std::runtime_error("multicast interface may be configured only once");
+            }
+            config.multicast_interface = require_value("--multicast-interface");
+            if (config.multicast_interface.empty()) {
+                throw std::runtime_error("invalid multicast interface name");
+            }
         } else {
             throw std::runtime_error("unknown option: " + arg);
         }
@@ -193,6 +202,32 @@ Config parse_args(int argc, char **argv) {
     sockaddr_un path_limit{};
     if (config.socket_path.empty() || config.socket_path.size() >= sizeof(path_limit.sun_path)) {
         throw std::runtime_error("invalid Unix socket path");
+    }
+    if (!config.multicast_interface.empty()) {
+        if (config.multicast_interface.size() >= IFNAMSIZ) {
+            throw std::runtime_error("invalid multicast interface name");
+        }
+        errno = 0;
+        config.multicast_ifindex = if_nametoindex(config.multicast_interface.c_str());
+        if (config.multicast_ifindex == 0) {
+            throw std::runtime_error("multicast interface does not exist: " + config.multicast_interface);
+        }
+        Fd probe(socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0));
+        if (!probe) {
+            throw std::runtime_error("cannot inspect multicast interface");
+        }
+        ifreq request{};
+        std::memcpy(request.ifr_name, config.multicast_interface.c_str(),
+                    config.multicast_interface.size() + 1);
+        if (ioctl(probe.value, SIOCGIFFLAGS, &request) < 0) {
+            throw std::runtime_error("cannot inspect multicast interface flags");
+        }
+        const unsigned int flags = static_cast<unsigned short>(request.ifr_flags);
+        if ((flags & (IFF_UP | IFF_MULTICAST)) != (IFF_UP | IFF_MULTICAST) ||
+            (flags & IFF_LOOPBACK) != 0) {
+            throw std::runtime_error(
+                "multicast interface must be up, multicast-capable and non-loopback");
+        }
     }
     return config;
 }
@@ -503,9 +538,12 @@ Status receive_request(int client_fd, RequestV2 *request, std::uint64_t *request
         }
     } else if (multicast_operation) {
         const std::uint8_t scope = destination.s6_addr[1] & 0x0fU;
-        if (!IN6_IS_ADDR_MULTICAST(&destination) || scope < 3) {
-            // Interface-local and link-local groups require a caller-chosen
-            // interface scope. The protocol intentionally has no such field.
+        const bool valid_scope = scope == 3 || scope == 4 || scope == 5 ||
+                                 scope == 8 || scope == 14;
+        if (!IN6_IS_ADDR_MULTICAST(&destination) || !valid_scope) {
+            // Only the scopes assigned by the IPv6 multicast architecture are
+            // accepted. Interface-local, link-local, unassigned and reserved
+            // scopes remain unavailable through this protocol.
             return Status::kInvalidDestination;
         }
     } else if (!IN6_IS_ADDR_UNSPECIFIED(&destination)) {
@@ -519,42 +557,18 @@ Status receive_request(int client_fd, RequestV2 *request, std::uint64_t *request
     return Status::kOk;
 }
 
-bool join_multicast_interfaces(int socket_fd, const in6_addr &group, int *error) {
-    ifaddrs *interfaces = nullptr;
-    if (getifaddrs(&interfaces) < 0) {
-        *error = errno;
+bool join_multicast_interface(int socket_fd, const in6_addr &group,
+                              unsigned int interface_index, int *error) {
+    if (interface_index == 0) {
+        *error = ENODEV;
         return false;
     }
-
-    std::set<unsigned int> eligible_indices;
-    for (const ifaddrs *entry = interfaces; entry != nullptr; entry = entry->ifa_next) {
-        if (entry->ifa_name == nullptr ||
-            (entry->ifa_flags & (IFF_UP | IFF_MULTICAST)) != (IFF_UP | IFF_MULTICAST) ||
-            (entry->ifa_flags & IFF_LOOPBACK) != 0) {
-            continue;
-        }
-        const unsigned int index = if_nametoindex(entry->ifa_name);
-        if (index != 0) {
-            eligible_indices.insert(index);
-        }
-    }
-    freeifaddrs(interfaces);
-
-    int first_error = ENODEV;
-    std::size_t joined = 0;
-    for (unsigned int index : eligible_indices) {
-        ipv6_mreq membership{};
-        membership.ipv6mr_multiaddr = group;
-        membership.ipv6mr_interface = index;
-        if (setsockopt(socket_fd, IPPROTO_IPV6, IPV6_JOIN_GROUP,
-                       &membership, sizeof(membership)) == 0) {
-            ++joined;
-        } else if (first_error == ENODEV) {
-            first_error = errno;
-        }
-    }
-    if (joined == 0) {
-        *error = first_error;
+    ipv6_mreq membership{};
+    membership.ipv6mr_multiaddr = group;
+    membership.ipv6mr_interface = interface_index;
+    if (setsockopt(socket_fd, IPPROTO_IPV6, IPV6_JOIN_GROUP,
+                   &membership, sizeof(membership)) < 0) {
+        *error = errno;
         return false;
     }
     return true;
@@ -611,12 +625,15 @@ Fd accept_identity_socket(int listener_fd, int timeout_ms, int *error) {
     return accepted;
 }
 
-Fd create_identity_socket(const RequestV2 &request, const Identity &identity, int timeout_ms, int *error) {
+Fd create_identity_socket(const RequestV2 &request, const Identity &identity,
+                          unsigned int multicast_ifindex, int timeout_ms, int *error) {
     const auto operation = static_cast<Operation>(ntohs(request.operation));
     const bool tcp = operation == Operation::kConnectTcp || operation == Operation::kListenTcp;
     const bool connecting = operation == Operation::kConnectTcp || operation == Operation::kConnectUdp ||
                             operation == Operation::kConnectUdpMulticast;
     const bool multicast_join = operation == Operation::kJoinUdpMulticast;
+    const bool multicast_connect = operation == Operation::kConnectUdpMulticast;
+    const bool multicast_operation = multicast_join || multicast_connect;
     const bool reusable_tcp_connect = operation == Operation::kConnectTcp && request.source_port != 0;
     const auto deadline = SteadyClock::now() + std::chrono::milliseconds(timeout_ms);
     int type = tcp ? SOCK_STREAM : SOCK_DGRAM;
@@ -635,6 +652,19 @@ Fd create_identity_socket(const RequestV2 &request, const Identity &identity, in
             int disabled = 0;
             if (setsockopt(socket_fd.value, IPPROTO_IPV6, IPV6_MULTICAST_ALL,
                            &disabled, sizeof(disabled)) < 0) {
+                *error = errno;
+                return {};
+            }
+        }
+        if (multicast_operation && multicast_ifindex == 0) {
+            *error = ENODEV;
+            return {};
+        }
+        if (multicast_connect) {
+            if (setsockopt(socket_fd.value, IPPROTO_IPV6, IPV6_MULTICAST_IF,
+                           &multicast_ifindex, sizeof(multicast_ifindex)) < 0 ||
+                setsockopt(socket_fd.value, IPPROTO_IPV6, IPV6_MULTICAST_LOOP,
+                           &enabled, sizeof(enabled)) < 0) {
                 *error = errno;
                 return {};
             }
@@ -684,7 +714,8 @@ Fd create_identity_socket(const RequestV2 &request, const Identity &identity, in
         if (multicast_join) {
             in6_addr group{};
             std::memcpy(&group, request.destination_ipv6, sizeof(group));
-            if (!join_multicast_interfaces(socket_fd.value, group, error)) {
+            if (!join_multicast_interface(socket_fd.value, group,
+                                          multicast_ifindex, error)) {
                 return {};
             }
         }
@@ -774,7 +805,8 @@ void handle_client(int client_fd, const Config &config) {
     int socket_error = 0;
     Fd identity_socket = operation == Operation::kAcceptTcp
         ? accept_identity_socket(supplied_socket.value, config.connect_timeout_ms, &socket_error)
-        : create_identity_socket(request, identity, config.connect_timeout_ms, &socket_error);
+        : create_identity_socket(request, identity, config.multicast_ifindex,
+                                 config.connect_timeout_ms, &socket_error);
     if (!identity_socket) {
         send_response(client_fd, make_response(Status::kSocketFailed, request_id, socket_error, request_version));
         _exit(1);
