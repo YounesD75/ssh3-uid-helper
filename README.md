@@ -348,14 +348,20 @@ leases keep the `/128` present until the final release, and that replies return
 without crossing channel payloads. An occupied Identity Socket port and a
 stopped endpoint daemon are both checked to fail closed.
 
-The default input is `ssh3-cmxsafe` commit
-`92eb43fe668758e79d7e4b8b0228b32a2ad00e5d`. Set `SSH3_CMXSAFE_REPO` to use a
+The default input and release workflows are pinned to `ssh3-cmxsafe` commit
+`6af6213abba46a865d94d36ec33c0e5fb2bdb9d3`. Set `SSH3_CMXSAFE_REPO` to use a
 different local checkout and `SSH3_CMXSAFE_COMMIT` to select another immutable
-revision. Docker with privileged-container support is required; all network
-namespaces are created inside the disposable container and removed on exit.
-The Linux-only GitHub Actions workflow in `.github/workflows/mirror-e2e.yml`
-checks out that exact SSH3 revision and runs the same privileged-container test;
-there is deliberately no macOS or BSD matrix for these Linux kernel features.
+revision. That pin validates the merged Identity/Mirror Socket baseline; it is
+not advanced to an unmerged SSH3 multicast branch. The helper's local wire
+contract fixes `CONNECT_UDP_MULTICAST` and `JOIN_UDP_MULTICAST` as operations 6
+and 7, while coordinated SSH3/helper multicast acceptance remains a CMXsafe
+gate and must pass there before the remote integration pin moves.
+
+Docker with privileged-container support is required; all network namespaces
+are created inside the disposable container and removed on exit. The
+Linux-only GitHub Actions workflow in `.github/workflows/mirror-e2e.yml` checks
+out that exact SSH3 revision and runs the same privileged-container test; there
+is deliberately no macOS or BSD matrix for these Linux kernel features.
 
 The historical IPv4/socket proof-of-concept programs, unauthenticated daemon
 v1, textual client and host-specific test orchestrator have been removed. The

@@ -176,6 +176,18 @@ func TestBuildHelperRequestUDPMulticast(t *testing.T) {
 	}
 }
 
+func TestMulticastOperationWireValues(t *testing.T) {
+	// These literal values are the local daemon/client ABI. Keep this test
+	// independent of any SSH3 checkout so an unmerged remote branch cannot
+	// redefine the helper contract.
+	if helperOpConnectUDPMulticast != 6 {
+		t.Fatalf("CONNECT_UDP_MULTICAST operation=%d, want 6", helperOpConnectUDPMulticast)
+	}
+	if helperOpJoinUDPMulticast != 7 {
+		t.Fatalf("JOIN_UDP_MULTICAST operation=%d, want 7", helperOpJoinUDPMulticast)
+	}
+}
+
 func TestBuildHelperRequestUDPMulticastRejectsAmbiguousOrMissingSource(t *testing.T) {
 	for _, test := range []struct {
 		name       string
