@@ -8,6 +8,8 @@
 #include <endian.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pwd.h>
@@ -29,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -445,7 +448,17 @@ Status receive_request(int client_fd, RequestV2 *request, std::uint64_t *request
     const auto operation = static_cast<Operation>(ntohs(request->operation));
     if (operation != Operation::kConnectTcp && operation != Operation::kConnectUdp &&
         operation != Operation::kListenTcp && operation != Operation::kBindUdp &&
-        operation != Operation::kAcceptTcp) {
+        operation != Operation::kAcceptTcp &&
+        operation != Operation::kConnectUdpMulticast &&
+        operation != Operation::kJoinUdpMulticast) {
+        return Status::kMalformed;
+    }
+    const bool multicast_operation = operation == Operation::kConnectUdpMulticast ||
+                                     operation == Operation::kJoinUdpMulticast;
+    if (multicast_operation && version != kVersion2) {
+        // Versions 1 and 2 have the same fixed wire size, but these explicit
+        // operations were introduced with v2 and must never acquire meaning
+        // when replayed as a legacy request.
         return Status::kMalformed;
     }
     const bool requires_fd = operation == Operation::kAcceptTcp;
@@ -457,7 +470,8 @@ Status receive_request(int client_fd, RequestV2 *request, std::uint64_t *request
     }
     const bool service_operation = operation == Operation::kListenTcp ||
                                    operation == Operation::kBindUdp ||
-                                   operation == Operation::kAcceptTcp;
+                                   operation == Operation::kAcceptTcp ||
+                                   operation == Operation::kJoinUdpMulticast;
     if (service_operation && ntohs(request->destination_port) < kMinServicePort) {
         return Status::kInvalidDestination;
     }
@@ -473,12 +487,25 @@ Status receive_request(int client_fd, RequestV2 *request, std::uint64_t *request
     if (!service_operation && source_port != 0 && source_port < kMinServicePort) {
         return Status::kInvalidDestination;
     }
+    if (operation == Operation::kConnectUdpMulticast && source_port < kMinServicePort) {
+        // Multicast publishers preserve the source port observed by SSH3.
+        // Unlike legacy unicast connects, an ephemeral replacement is not
+        // permitted for this operation.
+        return Status::kInvalidDestination;
+    }
     in6_addr destination{};
     std::memcpy(&destination, request->destination_ipv6, sizeof(destination));
     if (operation == Operation::kConnectTcp || operation == Operation::kConnectUdp) {
         if (IN6_IS_ADDR_UNSPECIFIED(&destination) || IN6_IS_ADDR_LOOPBACK(&destination) ||
             IN6_IS_ADDR_MULTICAST(&destination) || IN6_IS_ADDR_V4MAPPED(&destination) ||
             IN6_IS_ADDR_LINKLOCAL(&destination)) {
+            return Status::kInvalidDestination;
+        }
+    } else if (multicast_operation) {
+        const std::uint8_t scope = destination.s6_addr[1] & 0x0fU;
+        if (!IN6_IS_ADDR_MULTICAST(&destination) || scope < 3) {
+            // Interface-local and link-local groups require a caller-chosen
+            // interface scope. The protocol intentionally has no such field.
             return Status::kInvalidDestination;
         }
     } else if (!IN6_IS_ADDR_UNSPECIFIED(&destination)) {
@@ -490,6 +517,47 @@ Status receive_request(int client_fd, RequestV2 *request, std::uint64_t *request
         *received_fd = std::move(incoming);
     }
     return Status::kOk;
+}
+
+bool join_multicast_interfaces(int socket_fd, const in6_addr &group, int *error) {
+    ifaddrs *interfaces = nullptr;
+    if (getifaddrs(&interfaces) < 0) {
+        *error = errno;
+        return false;
+    }
+
+    std::set<unsigned int> eligible_indices;
+    for (const ifaddrs *entry = interfaces; entry != nullptr; entry = entry->ifa_next) {
+        if (entry->ifa_name == nullptr ||
+            (entry->ifa_flags & (IFF_UP | IFF_MULTICAST)) != (IFF_UP | IFF_MULTICAST) ||
+            (entry->ifa_flags & IFF_LOOPBACK) != 0) {
+            continue;
+        }
+        const unsigned int index = if_nametoindex(entry->ifa_name);
+        if (index != 0) {
+            eligible_indices.insert(index);
+        }
+    }
+    freeifaddrs(interfaces);
+
+    int first_error = ENODEV;
+    std::size_t joined = 0;
+    for (unsigned int index : eligible_indices) {
+        ipv6_mreq membership{};
+        membership.ipv6mr_multiaddr = group;
+        membership.ipv6mr_interface = index;
+        if (setsockopt(socket_fd, IPPROTO_IPV6, IPV6_JOIN_GROUP,
+                       &membership, sizeof(membership)) == 0) {
+            ++joined;
+        } else if (first_error == ENODEV) {
+            first_error = errno;
+        }
+    }
+    if (joined == 0) {
+        *error = first_error;
+        return false;
+    }
+    return true;
 }
 
 bool validate_listener(int listener_fd, const Identity &identity, std::uint16_t network_port) {
@@ -546,7 +614,9 @@ Fd accept_identity_socket(int listener_fd, int timeout_ms, int *error) {
 Fd create_identity_socket(const RequestV2 &request, const Identity &identity, int timeout_ms, int *error) {
     const auto operation = static_cast<Operation>(ntohs(request.operation));
     const bool tcp = operation == Operation::kConnectTcp || operation == Operation::kListenTcp;
-    const bool connecting = operation == Operation::kConnectTcp || operation == Operation::kConnectUdp;
+    const bool connecting = operation == Operation::kConnectTcp || operation == Operation::kConnectUdp ||
+                            operation == Operation::kConnectUdpMulticast;
+    const bool multicast_join = operation == Operation::kJoinUdpMulticast;
     const bool reusable_tcp_connect = operation == Operation::kConnectTcp && request.source_port != 0;
     const auto deadline = SteadyClock::now() + std::chrono::milliseconds(timeout_ms);
     int type = tcp ? SOCK_STREAM : SOCK_DGRAM;
@@ -561,14 +631,28 @@ Fd create_identity_socket(const RequestV2 &request, const Identity &identity, in
             *error = errno;
             return {};
         }
+        if (multicast_join) {
+            int disabled = 0;
+            if (setsockopt(socket_fd.value, IPPROTO_IPV6, IPV6_MULTICAST_ALL,
+                           &disabled, sizeof(disabled)) < 0) {
+                *error = errno;
+                return {};
+            }
+        }
         if (reusable_tcp_connect &&
             setsockopt(socket_fd.value, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled)) < 0) {
             *error = errno;
             return {};
         }
+        if (multicast_join &&
+            (setsockopt(socket_fd.value, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled)) < 0 ||
+             setsockopt(socket_fd.value, SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)) < 0)) {
+            *error = errno;
+            return {};
+        }
         sockaddr_in6 source{};
         source.sin6_family = AF_INET6;
-        source.sin6_addr = identity.source;
+        source.sin6_addr = multicast_join ? in6addr_any : identity.source;
         if (connecting) {
             source.sin6_port = request.source_port;
         } else {
@@ -594,6 +678,13 @@ Fd create_identity_socket(const RequestV2 &request, const Identity &identity, in
         if (operation == Operation::kListenTcp) {
             if (listen(socket_fd.value, 128) < 0) {
                 *error = errno;
+                return {};
+            }
+        }
+        if (multicast_join) {
+            in6_addr group{};
+            std::memcpy(&group, request.destination_ipv6, sizeof(group));
+            if (!join_multicast_interfaces(socket_fd.value, group, error)) {
                 return {};
             }
         }

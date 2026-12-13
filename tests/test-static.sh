@@ -29,8 +29,14 @@ grep -Fq 'MSG_NOSIGNAL' "$repo/src/helper_daemon_v2.cpp"
 grep -Fq 'kListenTcp = 3' "$repo/src/protocol.h"
 grep -Fq 'kBindUdp = 4' "$repo/src/protocol.h"
 grep -Fq 'kAcceptTcp = 5' "$repo/src/protocol.h"
+grep -Fq 'kConnectUdpMulticast = 6' "$repo/src/protocol.h"
+grep -Fq 'kJoinUdpMulticast = 7' "$repo/src/protocol.h"
 grep -Fq 'listenIdentityTCP' "$repo/src/dial_uid.go"
 grep -Fq 'bindIdentityUDP' "$repo/src/dial_uid.go"
+grep -Fq 'bindIdentityUDPMulticast' "$repo/src/dial_uid.go"
+grep -Fq 'IPV6_JOIN_GROUP' "$repo/src/helper_daemon_v2.cpp"
+grep -Fq 'IPV6_MULTICAST_ALL' "$repo/src/helper_daemon_v2.cpp"
+grep -Fq 'SO_REUSEPORT' "$repo/src/helper_daemon_v2.cpp"
 grep -Fq 'accept_identity_socket' "$repo/src/helper_daemon_v2.cpp"
 grep -Fq 'c5d8de70b5327145858b984db54948a82fdbeb0a' "$repo/tests/test-ssh3-integration.sh"
 [ -x "$repo/tests/check_ssh3_forwarding.py" ]
@@ -62,12 +68,8 @@ if grep -Eq 'net\.(Dial|DialTCP|DialUDP|Listen|ListenTCP|ListenUDP)\(' "$repo/sr
     exit 1
 fi
 
-if grep -Eq 'SO_REUSEPORT' "$repo/src/helper_daemon_v2.cpp"; then
-    echo 'service sockets must not permit competing port owners' >&2
-    exit 1
-fi
-
 grep -Fq 'dialIdentityTCP' "$repo/ssh3-uid-helper.patch"
 grep -Fq 'dialIdentityUDP' "$repo/ssh3-uid-helper.patch"
+grep -Fq 'bindIdentityUDPMulticast' "$repo/ssh3-uid-helper.patch"
 
 echo 'static security checks passed'

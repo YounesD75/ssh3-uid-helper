@@ -22,6 +22,7 @@ held_pid=""
 slow_pids=""
 group_backup=""
 gid_chain=CMXSSH3_GID
+mcast_if=cmxmcast0
 
 cleanup() {
     for pid in $slow_pids $held_pid $daemon_pid $service_pid; do
@@ -36,6 +37,7 @@ cleanup() {
     ip6tables-nft -w 5 -t filter -X "$gid_chain" 2>/dev/null || true
     nft delete table inet cmxsafe_helper_skuid 2>/dev/null || true
     nft delete table inet cmxsafe_helper_test 2>/dev/null || true
+    ip link del "$mcast_if" 2>/dev/null || true
     if [ -n "$group_backup" ] && [ -f "$group_backup" ]; then
         cat "$group_backup" >/etc/group
     fi
@@ -79,6 +81,11 @@ chmod 0750 "$tmp_dir"
 ip -6 addr add fd00::10/128 dev lo nodad
 ip -6 addr add fd00::11/128 dev lo nodad
 ip -6 addr add fd00::20/128 dev lo nodad
+ip link add "$mcast_if" type dummy
+ip link set dev "$mcast_if" multicast on
+ip link set dev "$mcast_if" up
+ip -6 addr add 2001:db8:ffff::1/64 dev "$mcast_if" nodad
+ip -6 route replace ff00::/8 dev "$mcast_if"
 
 "$binary" \
     --socket "$tmp_dir/helper.sock" \
@@ -109,6 +116,14 @@ python3 "$repo/tests/helper_client.py" tcp "$tmp_dir/helper.sock" "$identity_uid
 python3 "$repo/tests/helper_client.py" udp "$tmp_dir/helper.sock" "$identity_uid"
 python3 "$repo/tests/helper_client.py" protocol-v2 "$tmp_dir/helper.sock" "$identity_uid"
 python3 "$repo/tests/helper_client.py" tcp-fixed-reuse "$tmp_dir/helper.sock" "$identity_uid"
+python3 "$repo/tests/helper_client.py" multicast-fanout \
+    "$tmp_dir/helper.sock" "$identity_uid" "$service_uid"
+CMXSAFE_HELPER_INTEGRATION=1 \
+CMXSAFE_HELPER_TEST_UID="$identity_uid" \
+CMXSAFE_HELPER_TEST_SERVICE_UID="$service_uid" \
+CMXSAFE_HELPER_TEST_SOCKET="$tmp_dir/helper.sock" \
+    go test -run TestRealDaemonMulticast \
+      "$repo/src/dial_uid.go" "$repo/src/dial_uid_integration_test.go"
 
 # Prove the UID Netfilter sees on every server-side port-forwarding socket.
 # Counters do not terminate evaluation; the following UID gates decide whether

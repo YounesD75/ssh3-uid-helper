@@ -153,6 +153,101 @@ func TestBuildHelperRequestUDP(t *testing.T) {
 	}
 }
 
+func TestBuildHelperRequestUDPMulticast(t *testing.T) {
+	destination := &net.UDPAddr{IP: net.ParseIP("ff3e::1234"), Port: 16353}
+	request, requestID, socketType, err := buildHelperRequest(42, "udp6", destination, 24006)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(request) != helperRequestSize || requestID == 0 || socketType != unix.SOCK_DGRAM {
+		t.Fatalf("unexpected multicast request metadata: len=%d id=%d type=%d", len(request), requestID, socketType)
+	}
+	if got := binary.BigEndian.Uint16(request[6:8]); got != helperOpConnectUDPMulticast {
+		t.Fatalf("operation=%d", got)
+	}
+	if got := binary.BigEndian.Uint16(request[20:22]); got != 16353 {
+		t.Fatalf("destination port=%d", got)
+	}
+	if got := binary.BigEndian.Uint16(request[22:24]); got != 24006 {
+		t.Fatalf("source port=%d", got)
+	}
+	if got := net.IP(request[24:40]); !got.Equal(destination.IP) {
+		t.Fatalf("group=%s", got)
+	}
+}
+
+func TestBuildHelperRequestUDPMulticastRejectsAmbiguousOrMissingSource(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		group      string
+		sourcePort int
+	}{
+		{"interface-local", "ff01::1234", 24006},
+		{"link-local", "ff02::1234", 24006},
+		{"missing-source", "ff3e::1234", 0},
+		{"privileged-source", "ff3e::1234", 443},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if _, _, _, err := buildHelperRequest(42, "udp6", &net.UDPAddr{
+				IP: net.ParseIP(test.group), Port: 16353,
+			}, test.sourcePort); err == nil {
+				t.Fatal("invalid multicast connect accepted")
+			}
+		})
+	}
+	if _, _, _, err := buildHelperRequest(42, "tcp6", &net.UDPAddr{
+		IP: net.ParseIP("ff3e::1234"), Port: 16353,
+	}, 24006); err == nil {
+		t.Fatal("TCP multicast connect accepted")
+	}
+}
+
+func TestBuildHelperMulticastJoinRequest(t *testing.T) {
+	group := &net.UDPAddr{IP: net.ParseIP("ff3e::1234"), Port: 16353}
+	request, requestID, socketType, err := buildHelperMulticastJoinRequest(1007, group)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(request) != helperRequestSize || requestID == 0 || socketType != unix.SOCK_DGRAM {
+		t.Fatalf("unexpected multicast join metadata: len=%d id=%d type=%d", len(request), requestID, socketType)
+	}
+	if got := binary.BigEndian.Uint16(request[6:8]); got != helperOpJoinUDPMulticast {
+		t.Fatalf("operation=%d", got)
+	}
+	if got := binary.BigEndian.Uint16(request[20:22]); got != 16353 {
+		t.Fatalf("port=%d", got)
+	}
+	if got := binary.BigEndian.Uint16(request[22:24]); got != 0 {
+		t.Fatalf("source port=%d", got)
+	}
+	if got := net.IP(request[24:40]); !got.Equal(group.IP) {
+		t.Fatalf("group=%s", got)
+	}
+}
+
+func TestBuildHelperMulticastJoinRequestRejectsInvalidInput(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		group *net.UDPAddr
+	}{
+		{"nil", nil},
+		{"unicast", &net.UDPAddr{IP: net.ParseIP("fd00::20"), Port: 16353}},
+		{"unspecified", &net.UDPAddr{IP: net.ParseIP("::"), Port: 16353}},
+		{"loopback", &net.UDPAddr{IP: net.ParseIP("::1"), Port: 16353}},
+		{"interface-local", &net.UDPAddr{IP: net.ParseIP("ff01::20"), Port: 16353}},
+		{"link-local", &net.UDPAddr{IP: net.ParseIP("ff02::20"), Port: 16353}},
+		{"privileged-port", &net.UDPAddr{IP: net.ParseIP("ff3e::20"), Port: 443}},
+		{"zone", &net.UDPAddr{IP: net.ParseIP("ff3e::20"), Port: 16353, Zone: "eth0"}},
+		{"ipv4", &net.UDPAddr{IP: net.ParseIP("239.1.2.3"), Port: 16353}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if _, _, _, err := buildHelperMulticastJoinRequest(1007, test.group); err == nil {
+				t.Fatal("invalid multicast join accepted")
+			}
+		})
+	}
+}
+
 func TestBuildHelperServiceRequests(t *testing.T) {
 	tests := []struct {
 		name      string
