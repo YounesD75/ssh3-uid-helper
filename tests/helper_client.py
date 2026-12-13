@@ -3,6 +3,7 @@ import array
 import errno
 import ipaddress
 import os
+import select
 import socket
 import struct
 import sys
@@ -273,7 +274,7 @@ def request_multicast_socket(path, uid, operation, group, port, source_port=0):
         assert result.getsockname()[:2] == ("fd00::10", source_port), result.getsockname()
         assert result.getpeername()[:2] == (group, port), result.getpeername()
     else:
-        assert result.getsockname()[:2] == ("::", port), result.getsockname()
+        assert result.getsockname()[:2] == (group, port), result.getsockname()
         assert result.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR) == 1
         assert result.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT) == 1
     return result
@@ -357,6 +358,20 @@ def multicast_kernel_fanout(path, publisher_uid, subscriber_uid):
             pass
         else:
             raise AssertionError(f"different multicast group received datagram: {unexpected!r}")
+
+        # A wildcard bind would let unrelated unicast sent to the same UDP
+        # service port enter one of the reusable listeners. Binding each
+        # listener to its exact group must keep every such socket unreadable.
+        unicast_sender = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        try:
+            unicast_sender.bind(("fd00::11", 0))
+            unicast_sender.sendto(b"unicast-must-not-enter-group", ("fd00::10", port))
+            readable, _, _ = select.select([first, second, unrelated], [], [], 0.3)
+            if readable:
+                leaked = [(item.getsockname(), item.recvfrom(4096)) for item in readable]
+                raise AssertionError(f"unicast entered multicast listener: {leaked!r}")
+        finally:
+            unicast_sender.close()
     finally:
         sender.close()
         unrelated.close()

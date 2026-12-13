@@ -39,7 +39,7 @@ authenticated UID
   -> canonical 32-hex username
   -> canonical source IPv6
   -> bind(canonical IPv6, ephemeral, requested source, or unicast service port)
-     or bind([::], authorized multicast service port)
+     or bind(authorized multicast group and service port)
   -> connect(destination), listen/receive, or join an IPv6 multicast group
   -> SCM_RIGHTS back to SSH3
 ```
@@ -62,8 +62,9 @@ group vector, drops its real/effective/saved GID and UID, disables retained
 capabilities and sets `no_new_privs`. It verifies the resulting UID, primary
 GID, complete group vector, keep-caps state and `no_new_privs` state. Only then
 does it create an `AF_INET6` socket. Unicast and multicast publisher sockets
-bind the canonical source address; multicast subscriber sockets bind `[::]`
-on the requested service port so the kernel can deliver group traffic.
+bind the canonical source address; multicast subscriber sockets bind the exact
+group on the requested service port so the kernel can deliver group traffic
+without admitting unicast sent to that port.
 
 NSS membership is deliberately evaluated in the short-lived worker for each
 new connect, bind, listen, join or accept operation; it is not cached by the root
@@ -155,14 +156,16 @@ UP, multicast-capable and is not loopback. `CONNECT_UDP_MULTICAST` sets
 route. `JOIN_UDP_MULTICAST` is restricted to ports
 `1024..65535`. After the worker has dropped to the authenticated UID/GID vector,
 it creates an IPv6-only UDP socket, enables `SO_REUSEADDR` and `SO_REUSEPORT`,
-disables `IPV6_MULTICAST_ALL`, binds `[::]:port`, and applies
+disables `IPV6_MULTICAST_ALL`, binds the exact `group:port`, and applies
 one `IPV6_JOIN_GROUP` on that same fixed interface. It never joins `eth0`,
 `net1`, or any other interface implicitly. Each authenticated SSH3 session
 receives its own socket. Multiple authorized sessions may therefore join the
 same group and port, and the Linux kernel delivers a copy to each; the helper
 and SSH3 do not implement a user-space fanout loop. Disabling
 `IPV6_MULTICAST_ALL` prevents a socket from receiving traffic solely because a
-different process joined another group on the same port.
+different process joined another group on the same port. The exact group bind
+also prevents unicast addressed to the same service port from entering a
+multicast listener.
 
 The release manifest advertises both `ipv6-multicast-connect-join-v1` and
 `ipv6-multicast-pinned-interface-v1`. A control plane must require the second
@@ -300,7 +303,8 @@ The permanent suite contains:
   canonical IPv6 endpoints and the UID observed by Netfilter;
 - a kernel multicast regression that obtains two independently owned sockets
   for the same IPv6 group and port, proves that both receive one publisher's
-  datagram, and proves that a socket joined to a different group does not;
+  datagram, proves that a socket joined to a different group does not, and
+  rejects unicast addressed to the same UDP service port;
 - a live patched-SSH3 E2E that moves traffic through direct and reverse TCP
   and UDP port forwardings while every server-side socket uses the helper;
 - malformed request, invalid identity, privileged source port, occupied source

@@ -682,7 +682,16 @@ Fd create_identity_socket(const RequestV2 &request, const Identity &identity,
         }
         sockaddr_in6 source{};
         source.sin6_family = AF_INET6;
-        source.sin6_addr = multicast_join ? in6addr_any : identity.source;
+        if (multicast_join) {
+            // Bind the exact group, not [::]. A wildcard UDP bind would also
+            // accept unicast traffic addressed to this service port even when
+            // IPV6_MULTICAST_ALL is disabled; the group bind preserves kernel
+            // fanout while excluding that unrelated unicast traffic.
+            std::memcpy(&source.sin6_addr, request.destination_ipv6,
+                        sizeof(source.sin6_addr));
+        } else {
+            source.sin6_addr = identity.source;
+        }
         if (connecting) {
             source.sin6_port = request.source_port;
         } else {
